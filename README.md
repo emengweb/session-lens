@@ -1,150 +1,92 @@
 # session-lens
 
-**只读** 快速查询本地 AI 编码工具聊天记录的 CLI + Skill。一条命令查看某工具最近会话的进展摘要、任务板与最近消息，无需打开应用翻聊天记录。
+**只读**查询本机 AI 编码工具的会话。可以列出会话、按 ID 查看最近消息，也可以跨工具搜索正文，不用逐个打开应用翻记录。
 
-支持：**Codex CLI**、**pi**、**ZCode CLI**、**OpenCode**、**AionUi**（团队会话含任务板/角色提取）。
-
-## 设计原则
-
-- **只读**：只读取会话文件/数据库（SQLite 只读连接），绝不写入、不发送消息。
-- **本地**：所有数据来自本机 `~/.codex`、`~/.pi`、`~/.zcode`、`~/.local/share/opencode`、`%APPDATA%/AionUi`，无网络请求。
-- **容错**：损坏的会话文件/行自动跳过，不影响其他会话。
+支持 **Codex CLI、原生 Pi、ZCode、OpenCode、AionUi、Antigravity、T3 Code、Orca**。接入了 `work-report` 使用的四个本地会话来源与 Orca 搜索，不继承日报专用的 EnkiOS 目录或日期限制。
 
 ## 安装
 
-无依赖，只需 Node.js ≥ 22.5（用了内建 `node:sqlite`；不用 OpenCode 时 Node ≥ 18 即可，运行时会按需加载 adapter）。
+零第三方依赖。推荐 **Node.js ≥ 22.13**（内建 `node:sqlite`）或近期版本的 **Bun**（内建 `bun:sqlite`）。Orca 数据源另需安装并运行本机 Orca，其他来源不需要启动对应应用。
 
 ```bash
 git clone https://github.com/emengweb/session-lens.git
-# 作为 skill 使用时，把整个目录链接/拷贝到各工具的 skill 目录（见下文"作为 Skill 安装"）
+node bin/session-lens.mjs --sources         # 或 bun bin/session-lens.mjs --sources
+npm link                                    # 可选：链接为 session-lens 命令
 ```
 
 ## 使用
 
 ```bash
-node bin/session-lens.mjs -s <source> [选项]
-# 或
-npm link && session-lens -s <source>
+# 跨工具列出某个项目的会话，不输出消息正文
+session-lens -s zcode -s antigravity -s t3code -s pi --cwd 'D:/Project/Example' --list --json
+
+# 从列表复制 ID；完整 ID 优先，也可用唯一前缀
+session-lens -s t3code -i 't3code:<thread-id>' -n 4 --json
+
+# 跨工具正文查询。多个 pattern 是 OR 关系；省略 -s 会查所有可用来源
+session-lens --search 'FND-01' 'FND-0?' --search 're:/commit [0-9a-f]{7}/i' --context 1
+
+# 限定本机 Orca，在已索引的历史里找候选会话
+session-lens -s orca --search 'runtime contract' --json
 ```
 
-| 选项 | 说明 | 默认 |
-|------|------|------|
-| `-s, --source` | 数据来源: `codex` `pi` `zcode` `opencode` `aionui`；可重复传多个 | 查看模式必填 |
-| `--search` | **全文搜索**；可重复传多个 pattern，任一命中即算 | — |
-| `--context` | 搜索命中消息前后各取 N 条上下文 | 2 |
-| `--ctx-chars` | 上下文消息截断长度 | 300 |
-| `-j, --jobs` | 搜索并发度 | 3 |
-| `--limit` | 每个会话最多报告的命中条数 | 20 |
-| `-n, --last` | 显示最近 N 条文本消息 | 6 |
-| `--chars` | 每条消息截断长度 | 4000 |
-| `-t, --team` | 团队/标题/内容过滤关键字（大小写不敏感） | — |
-| `-r, --role` | 角色过滤 `lead`/`teammate`/`any` | any |
-| `-i, --id` | 会话 ID（支持前缀匹配，如 `54509c9`） | — |
-| `--cwd` | 按 cwd 包含匹配 | — |
-| `-l, --list` | 只列会话（ID/时间/标题/路径），不显示消息 | — |
-| `--json` | JSON 输出（任务板 + 最近消息） | — |
-| `--sources` | 列出支持的来源 | — |
+| 选项 | 说明 |
+|------|------|
+| `-s, --source <来源>` | 可重复传入。查看/列表必填；搜索可省略 |
+| `--search <pattern> [pattern2 ...]` | 正文搜索，可重复。每条消息只报告首个匹配的 pattern |
+| `-i, --id <ID>` | 可重复传入，支持 `source:ID`。完整 ID 优先；搜索对非完整前缀返回所有匹配，查看时如有歧义会提示用 `--list` 核对 |
+| `--cwd <路径或关键词>` | 绝对路径匹配该目录和子目录，Windows 路径兼容大小写和两种斜杠；相对关键词保留包含匹配。按记录的目录过滤，不猜缺失的目录 |
+| `-t, --team <关键字>` / `-r, --role <lead\|teammate\|any>` | 按团队、标题或内容过滤；角色对应团队身份，不是发言方 |
+| `-l, --list` | 仅列出会话，不显示消息；与搜索联用可只列命中的会话 |
+| `--limit <N>` | 最多列出 N 个会话，或最多展示每个会话的 N 条搜索命中；默认 20，不影响总命中数 |
+| `-n, --last <N>` / `--chars <N>` | 详情显示最近 N 条消息（默认 6）；消息/命中片段长度（默认 4000） |
+| `--context <N>` / `--ctx-chars <N>` | 命中前后各显示 N 条消息（默认 2，可为 0）；每条上下文长度（默认 300） |
+| `-j, --jobs <N>` | 同时加载的来源数，默认 3；不是多线程搜索 |
+| `--json` / `--sources` | 结构化输出 / 列出已注册来源 |
 
-### 示例
+### 搜索语法与输出
 
-```bash
-# AionUi 团队任务 RT-PRE-01 的 primary(lead) 最新进展 + 任务板
-session-lens -s aionui -t RT-PRE-01 -r lead -n 6
+- **纯文本**：忽略大小写的子串，兼容 Unicode 归一化；显示的是原文。查询以连字符开头时用等号，例如 `--search=--help`。
+- **通配符**：`*` 任意串、`?` 任意一个 Unicode 字符，支持跨行；用 `\*`、`\?` 搜索字面符号。片段从首个实际匹配位置开始，尾部 `*` 可延至消息末尾。
+- **正则**：`re:/表达式/flags`，按当前 JavaScript 运行时解释。Shell 中用单引号保留反斜杠，例如 `--search 're:/FND-\d{2}/i'`；正则有误会报参数错误，不降级成普通文本。
+- 正文命中（`matches`）按会话更新时间排序。超过 `--chars` 时保留命中附近，而不是只截取开头；文件大小及时间单独列出，SQLite 来源显示的是数据库文件信息。列表 `--list --json` 返回会话数组；搜索 JSON 有 `matches`、`indexedMatches` 和 `scanned`，其中 `errorDetails`、`warnings` 用于区分读取失败、部分覆盖和无命中。
+- 退出码：`0` 成功（搜索至少有一个正文命中或索引候选），`1` 无可用结果或读取失败，`2` 参数错误。有命中但部分来源不完整时仍会报告诊断。大体积的 SQLite 历史全扫可能较慢，优先用 `-s`、`--cwd` 或 `-i` 缩小读取范围。
 
-# pi 在 enki-next-v9 项目下的最近会话
-session-lens -s pi --cwd enki-next-v9 -n 3
+### Orca 的两个检索范围
 
-# Codex 最近会话列表
-session-lens -s codex -l
+- `-s orca --list` 列出本机 **Orca CLI 当前可见**的会话；可用列表里的 `orca_session_id:…` 查看。按 ID / 目录筛选后，最多读取最近 100 个可见会话，每个会话通过 `agent read` 最多取得最新 100 条条目；Orca 可能进一步缩短。没有进程工作目录时，若 Orca 提供工作区根路径，使用该路径。
+- `-s orca --search <纯文本>` 还会查询已开启的 **Agent Session History** 索引。`indexedMatches` 是 Orca 按相关性给出的历史候选和片段，不是精确子串命中，没有完整上下文；也可能和其他来源的结果重复。索引 ID 不一定能传给 `agent read`，且各查询最多取 5 页，每页 100 候选。正则、通配符及团队/角色过滤只用于 Orca CLI 可读取的会话正文，不用于历史索引。
+- 可用 `orca search --index-status --environment local --json` 检查索引（Linux 的独立安装通常用 `orca-ide`）。索引关闭、构建中、覆盖不足或分页受限时以诊断为准。Session Lens 不启动 Orca、不启用索引、不执行恢复命令，也不查询配对的远程主机。
 
-# OpenCode 指定会话 JSON 输出
-session-lens -s opencode --json -i ses_fc43...
-```
+## 本地数据源与路径配置
 
-### 全文搜索（跨工具定位）
+| 来源 | 默认读取位置 | 说明 |
+|------|--------------|------|
+| `codex` | `~/.codex/sessions/`、`~/.codex/archived_sessions/` | JSONL，支持 `CODEX_HOME`；同 ID 的活跃/归档副本去重 |
+| `pi` | `~/.pi/agent/sessions/` | 原生 Pi JSONL；`PI_CODING_AGENT_SESSION_DIR`、用户级 `settings.json` 的 `sessionDir` 或 `PI_CODING_AGENT_DIR` 下的 `sessions`。不读 T3 Code 的私有会话目录 |
+| `zcode` | `~/.zcode/cli/db/db.sqlite`、`~/.zcode/cli/agents/` | 只读主库和旧版子代理转录；支持 `ZCODE_HOME` |
+| `opencode` | `${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db` | SQLite；可设置 `SESSION_LENS_OPENCODE_DB` |
+| `aionui` | Windows: `%APPDATA%/AionUi/aionui`；macOS: `~/Library/Application Support/AionUi/aionui`；Linux: `${XDG_CONFIG_HOME:-~/.config}/AionUi/aionui` | `aionui-backend.db` 和旧版 `aionrs-sessions/sessions/*/state.json`；可设置 `SESSION_LENS_AIONUI_HOME` |
+| `antigravity` | `~/.gemini/antigravity/` | `conversation_summaries.db` 和本地 JSONL 转录；仅有旧 `.pb` 的会话不支持检索正文。支持 `SESSION_LENS_ANTIGRAVITY_HOME`，也识别 `WORK_REPORT_ANTIGRAVITY_HOME` |
+| `t3code` | `~/.t3/userdata/statev2.sqlite` | SQLite 投影表；依次支持 `SESSION_LENS_T3CODE_DB`、`SESSION_LENS_T3CODE_HOME`、`WORK_REPORT_T3CODE_HOME`。`HOME` 变量指含 `userdata` 的目录 |
+| `orca` | 本机 Orca CLI | 如不能从 PATH 自动定位，可用 `SESSION_LENS_ORCA_COMMAND` 指向原生可执行文件（Windows 用 `.exe`） |
 
-三种 pattern 形式（可任意组合、重复传入）：
+`SESSION_LENS_HOME` 为测试或便携场景覆盖用户主目录；此时忽略各文件来源的外部路径环境变量，Orca 默认跳过。只有另外明确设置 `SESSION_LENS_ORCA_COMMAND` 才会在此模式调用指定的本机 Orca CLI。它不会依照 `SESSION_LENS_HOME` 切换 Orca 的配置。
 
-- 纯文本 → 子串匹配（大小写不敏感）：`--search FND-01`
-- 含 `*` `?` → 通配符（`*` 任意串，`?` 单字符，包含匹配不锚定）：`--search 'FND-0?'`
-- `re:/.../flags` → 正则：`--search 're:/commit [0-9a-f]{7}/'`（单/双反斜杠写法均兼容）
-
-```bash
-# 全部 5 个工具中搜 FND-01（省略 -s 即全扫），命中前后各 2 条上下文 + 文件大小/日期
-session-lens --search FND-01
-
-# 多 pattern（OR 语义）+ 多工具 + 4 线程 + 指定会话 ID（可多个前缀）
-session-lens --search FND-01 --search 'CDX-0?' -s aionui -s pi -j 4 -i 54509c90
-
-# 正则 + JSON 输出（含 fileInfo.sizeBytes/modified/created）
-session-lens --search 're:/RT-PRE-01[\s\S]{0,40}completed/i' --json -s aionui
-```
-
-搜索结果按会话聚合，每条命中展示：命中消息全文 + 前后上下文 + 会话文件路径 + 大小/修改/创建时间。
-
-**性能**：原生单进程有界并发池（`--jobs`），比多次单进程调用快（目录只遍历一次、结果统一排序）。推荐 **bun** 运行（实测快约 2 倍），无 bun 时自动用 node：
-
-```bash
-bun bin/session-lens.mjs --search FND-01   # 或 node bin/session-lens.mjs --search FND-01
-```
+Session Lens 不发送消息、不写入会话内容、不上传历史；SQLite 以只读模式打开并读取 WAL。输出是未脱敏的本地会话资料，分享前请检查敏感信息。
 
 ## 作为 Skill 安装
 
-每个工具一个 SKILL.md 入口，同一份脚本，指向仓库安装位置：
-
-```bash
-REPO=~/tools/session-lens   # 换成你的实际克隆路径
-mkdir -p ~/.codex/skills ~/.zcode/skills ~/.config/opencode/skills ~/.pi/agent/skills
-
-for tool in codex zcode opencode pi; do
-  case $tool in
-    codex)    dir=~/.codex/skills/session-lens ;;
-    zcode)    dir=~/.zcode/skills/session-lens ;;
-    opencode) dir=~/.config/opencode/skills/session-lens ;;
-    pi)       dir=~/.pi/agent/skills/session-lens ;;
-  esac
-  mkdir -p "$dir"
-  cp SKILL.md "$dir/SKILL.md"
-done
-```
-
-SKILL.md 中的路径 `~/tools/session-lens` 需要改成你的仓库位置。
-
-## 数据源位置
-
-| source | 位置 | 格式 |
-|--------|------|------|
-| codex | `~/.codex/sessions/**` 与 `~/.codex/archived_sessions/` | JSONL（session_meta + response_item/message，model 取自 thread_settings_applied） |
-| pi | `~/.pi/agent/sessions/<cwd-slug>/*.jsonl` | JSONL（session 头 + message 行，model 取自 model_change） |
-| zcode | `~/.zcode/cli/agents/sess_*/agent_*/` | `metadata.json` + `transcript.jsonl`（剔除 system-reminder 注入与多轮重发去重；`<thinking>` 块不入聊天记录） |
-| opencode | `~/.local/share/opencode/opencode.db` | SQLite（session/message/part 表） |
-| aionui | `%APPDATA%/AionUi/aionui/aionrs-sessions/sessions/<id>/state.json` | JSON（messages 数组） |
-
-## 架构
-
-```
-bin/session-lens.mjs   # 入口
-src/
-  args.js              # CLI 参数解析
-  cli.js               # 输出渲染
-  core.js              # 统一数据模型 + 查询管线
-  fsutil.js            # 安全文件读取
-  adapters/
-    codex.js  pi.js  zcode.js  opencode.js  aionui.js   # 各工具格式 → SessionData
-test/                 # node:test，24 个单测（纯函数 fixture 驱动）
-```
-
-新增一个工具 = 在 `src/adapters/` 加一个文件（实现 `parse()` + `list()`）+ fixture 单测，`core.js` 与 CLI 无需改动。
+将 [SKILL.md](SKILL.md) 复制到所用工具的 `skills/session-lens/SKILL.md`，并按其中的仓库定位说明配置仓库路径。多个工具可以共用同一份克隆。
 
 ## 测试
 
 ```bash
-npm test        # node --test，30 个用例（单测 + fixture 集成 + 端到端）
+npm test      # Node.js：纯函数、合成会话/数据库、CLI 回归测试
+bun test      # 同一套测试，用 Bun 的 SQLite 实现
 ```
 
-## 环境变量
-
-- `SESSION_LENS_HOME`：覆盖主目录（默认 `~`）。测试与便携场景用；设置后所有 source 的数据根目录都指向该路径。
+适配器位于 `src/adapters/`，由 `src/core.js` 注册；正文搜索位于 `src/search.js`。
 
 ## License
 

@@ -7,14 +7,17 @@
  * - 纯函数优先：adapter 与查询逻辑全部可独立单测。
  */
 
+import { posix, win32 } from 'node:path';
+
 /** @typedef {{role:string, ts:string, text:string}} Message */
 
 /**
  * @typedef {Object} SessionData
  * @property {string} id
- * @property {string} source          adapter 名（codex/pi/zcode/opencode/aionui）
+ * @property {string} source          adapter 名
  * @property {string} title
  * @property {string} cwd
+ * @property {string[]} [cwds]        会话记录的其他工作目录
  * @property {string} model
  * @property {string} updated         ISO 时间
  * @property {string} file            会话文件路径
@@ -32,30 +35,24 @@ export function parseJsonl(content) {
   for (const line of content.split('\n')) {
     const t = line.trim();
     if (!t) continue;
-    try { out.push(JSON.parse(t)); } catch { /* 跳过损坏行 */ }
+    try {
+      const row = JSON.parse(t);
+      if (row && typeof row === 'object' && !Array.isArray(row)) out.push(row);
+    } catch { /* 跳过损坏行 */ }
   }
   return out;
 }
 
-/** 纯文本化任意 content 字段（string / 数组 / 对象）。 */
+const TEXT_PARTS = new Set(['text', 'input_text', 'output_text']);
+
+/** 只提取可见文本；有类型标记的工具、思考等内容不进入正文。 */
 export function flattenContent(content) {
-  if (content == null) return '';
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content.map((c) => {
-      if (typeof c === 'string') return c;
-      if (c && typeof c === 'object') {
-        if (typeof c.text === 'string') return c.text;
-        if (typeof c.thinking === 'string') return '';
-        if (c.type === 'provider_item') return '';
-      }
-      return '';
-    }).filter(Boolean).join('\n');
-  }
-  if (typeof content === 'object') {
-    if (typeof content.text === 'string') return content.text;
-    if (typeof content.content === 'string') return content.content;
-  }
+  if (Array.isArray(content)) return content.map(flattenContent).filter(Boolean).join('\n');
+  if (!content || typeof content !== 'object') return '';
+  if (content.type != null && !TEXT_PARTS.has(content.type)) return '';
+  if (typeof content.text === 'string') return content.text;
+  if (typeof content.content === 'string') return content.content;
   return '';
 }
 
@@ -64,16 +61,18 @@ export function flattenContent(content) {
  * 纯样板文本返回 ''。codex（aionui-session 来源）与 aionui adapter 共用。
  */
 export function stripGovernanceBoilerplate(text) {
-  if (!/^s*## Team Governance/.test(text)) return text;
-  const keepFrom = ['## Your Identity', '## New Messages', '## Current Task Board Summary']
-    .map((h) => text.indexOf(h)).filter((i) => i >= 0);
-  if (!keepFrom.length) return '';
-  return text.slice(Math.min(...keepFrom));
+  if (!/^\s*## Team Governance\s*(?:\r?\n|$)/.test(text)) return text;
+  const keepFrom = text.search(/^## (?:Your Identity|New Messages|Current Task Board Summary)\s*$/m);
+  return keepFrom === -1 ? '' : text.slice(keepFrom);
 }
 
 /** 按更新时间倒序。 */
 export function byUpdatedDesc(a, b) {
-  return a.updated < b.updated ? 1 : -1;
+  const time = (s) => {
+    const ms = Date.parse(s.updated);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
+  return time(b) - time(a) || 0;
 }
 
 /** 在消息文本中匹配子串（大小写不敏感）。 */
@@ -96,18 +95,15 @@ export function extractBoard(text) {
  */
 export function identityOf(session) {
   const first = session.messages[0]?.text || '';
-  const name = (first.match(/Name: ([^\n]+)/) || [])[1]
-    || (first.match(/You are \*\*([^*]+)\*\*/) || [])[1] || '';
-  const role = (first.match(/\nRole: ([^\n]+)/) || [])[1]
-    || (first.match(/\(role: ([^)]+)\)/) || [])[1] || '';
-  let team = (first.match(/## Your Team\nTeam: ([^\n]+)/) || [])[1] || '';
-  if (!team) {
-    for (const m of session.messages) {
-      const t = m.text.match(/Team: ([^\n]+)/);
-      if (t) { team = t[1]; break; }
-    }
-  }
-  return { name: (name || '').trim(), role: (role || '').trim().toLowerCase(), team: (team || '').trim() };
+  const meta = session.source === 'aionui' ? session.meta : undefined;
+  const identity = first.match(/^## (?:Your )?Identity[^\S\r\n]*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/m)?.[1] || '';
+  const name = meta?.name || identity.match(/^Name: ([^\r\n]+)/m)?.[1]
+    || first.match(/^You are \*\*([^*\r\n]+)\*\*[^\r\n]*\(role: (?:lead|teammate)\)/m)?.[1] || '';
+  const role = meta?.role || identity.match(/^Role: (lead|teammate)[^\S\r\n]*$/mi)?.[1]
+    || first.match(/^You are \*\*[^*\r\n]+\*\*[^\r\n]*\(role: (lead|teammate)\)/mi)?.[1] || '';
+  const team = meta?.team || session.messages.find((m) => /^## Your Team\s*$/m.test(m.text))
+    ?.text.match(/^## Your Team\r?\nTeam: ([^\r\n]+)/m)?.[1] || '';
+  return { name: name.trim(), role: role.trim().toLowerCase(), team: team.trim() };
 }
 
 /** 截断文本并标注总长。 */
@@ -116,27 +112,52 @@ export function clip(text, max) {
   return text.slice(0, max) + ` …[截断，共 ${text.length} 字符]`;
 }
 
-/**
- * 统一查询入口。
- *
- * @param {object} opts
- * @param {'codex'|'pi'|'zcode'|'opencode'|'aionui'} opts.source
- * @param {string} [opts.team]      团队/标题过滤关键字
- * @param {string} [opts.role]      角色过滤 lead|teammate|any（主要用于 aionui）
- * @param {string} [opts.id]        会话 ID 精确匹配
- * @param {string} [opts.cwd]       cwd 包含匹配
- * @param {number} [opts.limit]     最多列出的会话数
- * @returns {Promise<SessionData[]>} 按 updated 倒序
- */
-export async function findSessions(opts) {
-  const { source } = opts;
-  const mod = await loadAdapter(source);
-  let list = await mod.list();
-  if (opts.id) {
-    const want = String(opts.id).toLowerCase();
-    list = list.filter((s) => s.id === opts.id || s.id.toLowerCase().startsWith(want));
+/** 绝对路径按目录边界过滤；相对关键词保留包含匹配。 */
+export function cwdMatches(directory, filter) {
+  if (!filter) return true;
+  if (typeof directory !== 'string' || !directory) return false;
+  const slashes = (s) => s.replace(/\\/g, '/');
+  const wanted = slashes(filter);
+  if (!/^(?:[a-z]:)?\//i.test(wanted)) {
+    return slashes(directory).toLowerCase().includes(wanted.toLowerCase());
   }
-  if (opts.cwd) list = list.filter((s) => (s.cwd || '').toLowerCase().includes(String(opts.cwd).toLowerCase()));
+  const windows = /^[a-z]:\/|^\/\//i.test(wanted);
+  const normalize = (s) => (windows ? slashes(win32.normalize(s)).toLowerCase() : posix.normalize(slashes(s)))
+    .replace(/\/$/, '') || '/';
+  const key = normalize(wanted);
+  const actual = normalize(directory);
+  return actual === key || actual.startsWith(key.endsWith('/') ? key : key + '/');
+}
+
+function idParts(filter) {
+  const query = String(filter).toLowerCase();
+  const split = query.indexOf(':');
+  return split !== -1 && SOURCES.includes(query.slice(0, split))
+    ? [query.slice(0, split), query.slice(split + 1)] : ['', query];
+}
+
+export function sessionIdMatches(id, filter, source, exact = false) {
+  const [qualified, query] = idParts(filter);
+  if (!query || (qualified && qualified !== source)) return false;
+  const actual = String(id).toLowerCase();
+  return exact ? actual === query : actual.startsWith(query);
+}
+
+export function idsForSource(ids, source) {
+  return ids.map(idParts).filter(([src]) => !src || src === source).map(([, id]) => id);
+}
+
+/** 统一查询入口，返回按会话更新时间倒序的结果。 */
+export async function findSessions(opts) {
+  const { source, warn, required = true } = opts;
+  const mod = await loadAdapter(source);
+  const ids = opts.ids?.length ? opts.ids : opts.id ? [opts.id] : [];
+  // 带来源的 ID 不必去其他 adapter 查找。
+  const localIds = idsForSource(ids, source);
+  if (ids.length && !localIds.length) return [];
+  let list = await mod.list({ ids: localIds, cwd: opts.cwd, warn, required, metadataOnly: opts.metadataOnly });
+  if (localIds.length) list = list.filter((s) => localIds.some((id) => sessionIdMatches(s.id, id, source)));
+  if (opts.cwd) list = list.filter((s) => [s.cwd, ...(s.cwds || [])].some((cwd) => cwdMatches(cwd, opts.cwd)));
   if (opts.team) {
     const needle = String(opts.team).toLowerCase();
     list = list.filter((s) => {
@@ -146,18 +167,15 @@ export async function findSessions(opts) {
         || s.messages.some((m) => textIncludes(m, opts.team));
     });
   }
-  if (opts.role && opts.role !== 'any') {
-    list = list.filter((s) => identityOf(s).role === opts.role);
-  }
+  if (opts.role && opts.role !== 'any') list = list.filter((s) => identityOf(s).role === opts.role);
   list.sort(byUpdatedDesc);
-  if (opts.limit) list = list.slice(0, Math.max(1, opts.limit));
-  return list;
+  return opts.limit ? list.slice(0, opts.limit) : list;
 }
 
 /** 已注册的 adapter。 */
-export const SOURCES = ['codex', 'pi', 'zcode', 'opencode', 'aionui'];
+export const SOURCES = Object.freeze(['codex', 'pi', 'zcode', 'opencode', 'aionui', 'antigravity', 't3code', 'orca']);
 
-async function loadAdapter(source) {
+export async function loadAdapter(source) {
   if (!SOURCES.includes(source)) {
     throw new Error(`未知来源: ${source}（可用: ${SOURCES.join(', ')}）`);
   }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseJsonl, flattenContent, byUpdatedDesc, textIncludes,
+  parseJsonl, flattenContent, byUpdatedDesc, textIncludes, cwdMatches, stripGovernanceBoilerplate,
   extractBoard, identityOf, clip, findSessions, SOURCES,
 } from '../src/core.js';
 
@@ -60,5 +60,29 @@ test('findSessions 校验未知来源', async () => {
 });
 
 test('SOURCES 完整', () => {
-  assert.deepEqual([...SOURCES].sort(), ['aionui', 'codex', 'opencode', 'pi', 'zcode']);
+  assert.deepEqual([...SOURCES].sort(), ['aionui', 'antigravity', 'codex', 'opencode', 'orca', 'pi', 't3code', 'zcode']);
+});
+
+test('排序使用实际时间而非字符串顺序；无时间的会话排最后', () => {
+  const recent = { updated: '2026-09-01T05:00:00.250Z' };
+  const older = { updated: '2026-09-01T13:00:00+08:00' };
+  const unknown = { updated: '' };
+  assert.deepEqual([unknown, older, recent].sort(byUpdatedDesc), [recent, older, unknown]);
+  assert.equal(byUpdatedDesc(older, older), 0);
+});
+
+test('cwd: Windows 大小写及斜杠；绝对路径按目录边界', () => {
+  assert.ok(cwdMatches('d:\\project\\EnkiOS\\sub', 'D:/Project/EnkiOS/'));
+  assert.ok(!cwdMatches('D:/Project/EnkiOS-old', 'd:/project/EnkiOS'));
+  assert.ok(!cwdMatches('D:/Project/EnkiOS/../Other', 'D:/Project/EnkiOS'));
+  assert.ok(cwdMatches('/tmp/EnkiOS/sub', 'enkios'));
+  assert.ok(!cwdMatches('/tmp/EnkiOS/sub', '/tmp/enkios'));
+  assert.ok(!cwdMatches(undefined, '/tmp/EnkiOS'));
+});
+
+test('只过滤带类型的非正文、损坏 JSONL 和纯团队治理样板', () => {
+  assert.equal(flattenContent([{ type: 'thinking', text: '不可见' }, { type: 'tool_result', text: '工具' }, { type: 'text', text: '正文' }]), '正文');
+  assert.deepEqual(parseJsonl('null\n{}\n[]\n5\n"a"'), [{}]);
+  assert.equal(stripGovernanceBoilerplate('\n  ## Team Governance\nexample'), '');
+  assert.equal(stripGovernanceBoilerplate('## Team Governance\nexample ## Your Identity\n## New Messages\nvisible'), '## New Messages\nvisible');
 });

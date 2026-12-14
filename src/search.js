@@ -1,171 +1,196 @@
-/**
- * 全文搜索：多 pattern（子串/通配符/正则）、上下文窗口、文件信息、
- * 多 source 并发（有界并发池）。
- */
-import { findSessions, SOURCES, identityOf } from './core.js';
+/** 全文搜索：多 pattern、上下文窗口与有界来源加载。 */
+import { byUpdatedDesc, findSessions, idsForSource, loadAdapter, SOURCES, identityOf, sessionIdMatches } from './core.js';
 import fs from 'node:fs';
 
-/**
- * 编译 pattern 列表：
- * - `re:/.../flags` 正则（默认 flags ''；g 标志被剥离以防 lastIndex 状态化误判）
- * - 含 `*` 或 `?` 按通配符（转成正则，大小写不敏感，包含匹配不锚定）
- * - 其余子串匹配（大小写不敏感，字面量安全，Unicode-aware）
- * @param {string[]} patterns
- */
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function execMatch(re, text) {
+  re.lastIndex = 0; // g/y 每条消息都从头匹配；保留 y 的起点语义
+  const m = re.exec(text);
+  return m ? { matched: m[0], index: m.index } : null;
+}
+
+/** 纯文本、通配符（可用 \* / \? 转义）及 re:/.../flags。 */
 export function compilePatterns(patterns) {
-  if (!Array.isArray(patterns) || patterns.length === 0) {
-    throw new Error('至少一个查询 pattern（--search）');
-  }
-  const substringRes = new Map();
-  return patterns.map((raw) => {
-    const p = String(raw);
-    const reMatch = p.match(/^re:\/(.*)\/([gimsuy]*)$/s);
-    if (reMatch) {
-      // 兼容单反斜杠（shell 直传）与双反斜杠（JSON/JS 字面量）两种写法：
-      // 先按原文编译；命中不了/编译失败再把 \\ 归一为 \ 重试。
-      const build = (body) => {
-        try { return new RegExp(body, reMatch[2] || ''); } catch { return null; }
-      };
-      const BS = String.fromCharCode(92); // 一个反斜杠字符（避免转义歧义）
-      const re = build(reMatch[1]) || build(reMatch[1].split(BS + BS).join(BS));
-      if (!re) throw new Error(`无效正则 ${p}`);
-      // g 标志会让 exec 携带 lastIndex 状态，跨文本搜索时出现漏报；剥离 g/y
-      const safeFlags = (reMatch[2] || '').replace(/[gy]/g, '');
-      const safeRe = safeFlags === (reMatch[2] || '') ? re : new RegExp(re.source, safeFlags);
-      return { kind: 'regex', raw: p, re: safeRe, test: (text) => { const m = safeRe.exec(text); return m ? { matched: m[0] } : null; } };
+  if (!Array.isArray(patterns) || !patterns.length) throw new Error('至少一个查询 pattern（--search）');
+  return patterns.map((p) => {
+    if (typeof p !== 'string' || !p.trim()) throw new Error('搜索 pattern 不能为空');
+    if (p.startsWith('re:')) {
+      const m = p.match(/^re:\/(.*)\/([a-z]*)$/s);
+      if (!m) throw new Error(`无效正则 ${p}（使用 re:/表达式/flags）`);
+      let re;
+      try { re = new RegExp(m[1], m[2]); }
+      catch { throw new Error(`无效正则 ${p}`); }
+      return { kind: 'regex', raw: p, test: (text) => execMatch(re, text) };
     }
-    if (p.includes('*') || p.includes('?')) {
-      // 不锚定：搜索语义是“文本中包含匹配”，* / ? 作为段内通配符
-      const esc = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*').replace(/\?/g, '[\\s\\S]');
-      const re = new RegExp(esc, 'i');
-      return { kind: 'glob', raw: p, re, test: (text) => { const m = re.exec(text); return m ? { matched: m[0] } : null; } };
-    }
-    const needle = p.toLowerCase();
+
+    const tokens = p.match(/\\[?*]|[?*]|[^]/gu);
+    if (tokens.some((c) => c === '*' || c === '?')) return compileGlob(p, tokens);
+
+    const literal = tokens.map((c) => c.length === 2 && c[0] === '\\' ? c[1] : c).join('');
+    const re = new RegExp(escapeRegExp(literal), 'iu');
+    const folded = foldCase(literal);
     return {
-      kind: 'substring', raw: p,
-      // 字面量安全 + Unicode 大小写折叠（İ→i̇ 等组合字符）：对 pattern 与文本都做
-      // NFKD 归一并去除 combining marks 后再不区分大小写地匹配
-      test: (text) => {
-        if (!substringRes.has(p)) {
-          substringRes.set(p, new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'));
-        }
-        const re = substringRes.get(p);
-        const m = re.exec(text) || re.exec(foldCase(text));
-        return m ? { matched: m[0] } : null;
-      },
+      kind: 'substring', raw: p, literal,
+      test: (text) => execMatch(re, text) || (folded ? foldedMatch(text, folded) : null),
     };
   });
 }
 
-/** Unicode 折叠：NFKD 归一 + 去 combining marks + 小写化。 */
-function foldCase(s) {
-  return s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+/** 将 * 隔开的固定宽度片段依序查找，避免在长消息上回溯。 */
+function compileGlob(raw, tokens) {
+  const segments = [];
+  let chunk = '';
+  for (const token of [...tokens, '*']) {
+    if (token === '*') {
+      if (chunk) segments.push(new RegExp(chunk, 'gsui'));
+      chunk = '';
+    } else chunk += token === '?' ? '.' : escapeRegExp(token.length === 2 && token[0] === '\\' ? token[1] : token);
+  }
+  return {
+    kind: 'glob', raw,
+    test(text) {
+      let index;
+      let end = 0;
+      for (const re of segments) {
+        re.lastIndex = end;
+        const m = re.exec(text);
+        if (!m) return null;
+        index ??= m.index;
+        end = re.lastIndex;
+      }
+      // 前导 * 不拉长片段；尾部 * 可消费到消息末尾。保留首个固定片段作为截取锚点。
+      index ??= 0;
+      const anchor = segments[0] ? segments[0].lastIndex - index : 0;
+      if (tokens.at(-1) === '*') end = text.length;
+      return { matched: text.slice(index, end), index, anchor };
+    },
+  };
 }
 
-/**
- * 会话级搜索：任一 pattern 命中即记录该消息。
- *
- * @param {object} opts
- * @param {string[]} opts.sources         参与搜索的 source 列表
- * @param {object[]} opts.patterns        compilePatterns 的产物
- * @param {string[]} [opts.ids]           会话 ID（含前缀）过滤
- * @param {string}   [opts.team]          团队/内容过滤（复用 findSessions）
- * @param {string}   [opts.role]          角色过滤
- * @param {string}   [opts.cwd]           cwd 过滤
- * @param {number}   [opts.context=2]     命中消息前后各取 N 条
- * @param {number}   [opts.ctxChars=300]  上下文消息截断长度
- * @param {number}   [opts.jobs=3]        并发度
- * @param {number}   [opts.limit]         每个会话最多报告的命中条数
- * @returns {Promise<{matches: object[], scanned: object}>}
- */
+function foldCase(s) {
+  return s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/ς/g, 'σ');
+}
+
+/** 归一化命中也返回原文位置，不把归一化字符串当作原文。 */
+function foldedMatch(text, needle) {
+  const folded = foldCase(text);
+  const start = folded.indexOf(needle);
+  if (start === -1) return null;
+  if (folded === text) return { matched: text.slice(start, start + needle.length), index: start };
+  const end = start + needle.length;
+  let orig = 0;
+  let target = 0;
+  let index;
+  let stop;
+  for (const c of text) {
+    const next = target + foldCase(c).length;
+    if (index == null && next > start) index = orig;
+    if (index != null && target < end) stop = orig + c.length;
+    if (target >= end && next > target) break;
+    if (stop === orig && target === end && next === target) stop += c.length;
+    target = next;
+    orig += c.length;
+  }
+  return index == null ? null : { matched: text.slice(index, stop), index };
+}
+
+/** 按来源限制同时进行的加载任务，保持输入顺序。 */
+export async function mapSources(sources, jobs, visit) {
+  const result = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < sources.length) {
+      const i = cursor++;
+      result[i] = await visit(sources[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(jobs, sources.length)) }, worker));
+  return result;
+}
+
+/** 会话级搜索：每条消息只记录首个命中的 pattern。 */
 export async function searchSessions(opts) {
   const {
     sources = [...SOURCES], patterns, ids = [], team = '', role = 'any', cwd = '',
-    context = 2, ctxChars = 300, jobs = 3, limit = 20,
+    context = 2, ctxChars = 300, jobs = 3, limit = 20, chars, required = opts.sources != null,
   } = opts;
   const t0 = Date.now();
-  // sessions = 进入搜索的目标会话数；errors/errorDetails = 加载与搜索失败明细
-  const scanned = { sessions: 0, durationMs: 0, errors: 0, errorDetails: [] };
-
-  // 1) 每个 source 独立过滤出目标会话（串行遍历，会话解析本身是本地 IO）
-  const perSource = [];
-  for (const src of sources) {
+  const jobsBySource = await mapSources([...new Set(sources)], jobs, async (source) => {
+    const out = { matches: [], indexedMatches: [], exactIds: [], sessions: 0, errors: [], warnings: [] };
+    const localIds = idsForSource(ids, source);
+    if (ids.length && !localIds.length) return out;
+    const warn = (msg) => out.warnings.push(`${source}: ${msg}`);
+    const fail = (e) => out.errors.push(`${source}: ${e.message || e}`);
     try {
-      // 传入全部 ids，让 core 的前缀过滤一次性生效（此前只传 ids[0] 导致多 id 漏配）
-      const idArg = ids.length === 1 ? ids[0]
-        : ids.length > 1 ? undefined /* 多 id 下方统一过滤，避免 core 只支持单 id */
-        : undefined;
-      const list = await findSessions({
-        source: src,
-        ...(idArg ? { id: idArg } : {}),
-        ...(team ? { team } : {}),
-        ...(role && role !== 'any' ? { role } : {}),
-        ...(cwd ? { cwd } : {}),
-      });
-      scanned.sessions += list.length;
-      perSource.push(...list.map((s) => ({ ...s, _src: src })));
-    } catch (e) {
-      scanned.errors++;
-      scanned.errorDetails.push(`${src}: ${e && e.message ? e.message : e}`);
-    }
-  }
+      const sessions = await findSessions({ source, ids, team, role, cwd, warn, required });
+      out.sessions = sessions.length;
+      for (const sess of sessions) {
+        for (const id of ids) if (sessionIdMatches(sess.id, id, source, true)) out.exactIds.push(id);
+        try {
+          const m = searchOneSession(sess, patterns, { context, ctxChars, limit, chars });
+          if (m) out.matches.push(m);
+        } catch (e) { fail(e); }
+      }
+    } catch (e) { fail(e); }
 
-  // 多 id（含单 id 兼容）：前缀或全等匹配
-  let targets = perSource;
-  if (ids.length) {
-    const want = ids.map((i) => String(i).toLowerCase());
-    targets = perSource.filter((s) => want.some((w) => s.id === w || s.id.toLowerCase().startsWith(w)));
-  }
-
-  // 2) 有界并发池执行会话级搜索
-  const matches = [];
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < targets.length) {
-      const sess = targets[cursor++];
-      try {
-        const m = searchOneSession(sess, patterns, { context, ctxChars, limit });
-        if (m) matches.push(m);
-      } catch (e) {
-        scanned.errors++;
-        scanned.errorDetails.push(`search ${sess.id}: ${e && e.message ? e.message : e}`);
+    // Orca 索引采用原生相关性语义，不把候选片段当作精确命中或完整会话。
+    if (source === 'orca') {
+      const queries = [...new Set(patterns.filter((p) => p.kind === 'substring').map((p) => p.literal ?? p.raw))];
+      if (queries.length && !team && role === 'any') {
+        try {
+          const { searchIndex } = await loadAdapter(source);
+          out.indexedMatches = await searchIndex({ queries, ids: localIds, cwd, warn, required });
+        } catch (e) { fail(e); }
+      } else if (required) {
+        warn('Orca 历史索引只支持纯文本查询，不能按团队或角色筛选；其余条件仅检索可读会话');
       }
     }
+    return out;
+  });
+  const exactIds = new Set(jobsBySource.flatMap((o) => o.exactIds));
+  const allowed = (row) => !ids.length || ids.some((id) => (
+    sessionIdMatches(row.sessionId, id, row.source, exactIds.has(id))
+  ));
+  const matches = jobsBySource.flatMap((o) => o.matches).filter(allowed).sort(byUpdatedDesc);
+  // 索引只返回当前查询的候选，不能用它判定某个完整 ID 是否存在。
+  const indexedMatches = jobsBySource.flatMap((o) => o.indexedMatches).filter(allowed).sort(byUpdatedDesc);
+  const errorDetails = jobsBySource.flatMap((o) => o.errors);
+  const warnings = jobsBySource.flatMap((o) => o.warnings);
+  const scanned = {
+    sessions: jobsBySource.reduce((n, o) => n + o.sessions, 0), durationMs: Date.now() - t0,
+    errors: errorDetails.length, errorDetails, warnings: [...new Set(warnings)],
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(jobs, targets.length || 1)) }, worker));
-
-  matches.sort((a, b) => (a.fileInfo.modified < b.fileInfo.modified ? 1 : -1));
-  scanned.durationMs = Date.now() - t0;
-  return { matches, scanned };
+  return { matches, indexedMatches, scanned };
 }
 
 /** 单会话搜索。无命中返回 null。 */
-function searchOneSession(sess, patterns, { context, ctxChars, limit }) {
+function searchOneSession(sess, patterns, { context, ctxChars, limit, chars }) {
   const hits = [];
+  let totalHits = 0;
+  const asContext = (m) => ({ role: m.role, ts: m.ts, text: clipAround(m.text, ctxChars) });
   sess.messages.forEach((msg, idx) => {
     for (const p of patterns) {
       const r = p.test(msg.text);
-      if (r) {
+      if (!r) continue;
+      totalHits++;
+      if (hits.length < limit) {
         hits.push({
           msgIndex: idx,
           role: msg.role,
           ts: msg.ts,
-          text: msg.text,
-          matched: typeof r?.matched === 'string' ? r.matched : p.raw,
+          text: clipAround(msg.text, chars, r.index, r.anchor ?? r.matched?.length),
+          matched: clipAround(typeof r.matched === 'string' ? r.matched : p.raw, chars),
           pattern: p.raw,
           patternKind: p.kind,
-          before: idx > 0 ? sess.messages.slice(Math.max(0, idx - context), idx)
-            .map((m) => ({ role: m.role, ts: m.ts, text: clip(m.text, ctxChars) })) : [],
-          after: sess.messages.slice(idx + 1, idx + 1 + context)
-            .map((m) => ({ role: m.role, ts: m.ts, text: clip(m.text, ctxChars) })),
+          before: sess.messages.slice(Math.max(0, idx - context), idx).map(asContext),
+          after: sess.messages.slice(idx + 1, idx + 1 + context).map(asContext),
         });
-        break; // 一条消息只报告第一个命中的 pattern
       }
+      break;
     }
   });
-  if (!hits.length) return null;
-  const shown = hits.slice(0, limit);
-  const fi = fileInfo(sess.file);
+  if (!totalHits) return null;
   const id = identityOf(sess);
   return {
     source: sess.source,
@@ -177,15 +202,19 @@ function searchOneSession(sess, patterns, { context, ctxChars, limit }) {
     model: sess.model,
     updated: sess.updated,
     messageCount: sess.messages.length,
-    totalHits: hits.length,
-    hits: shown,
+    totalHits,
+    hits,
     file: sess.file,
-    fileInfo: fi,
+    fileInfo: fileInfo(sess.file),
   };
 }
 
-function clip(text, n) {
-  return text.length > n ? text.slice(0, n) + '…' : text;
+/** 截断时保留命中位置，即使它在长消息末尾。 */
+function clipAround(text, max = Infinity, index = 0, length = 0) {
+  if (text.length <= max) return text;
+  const lead = Math.min(Math.floor(max / 4), Math.max(0, max - length));
+  const start = index + length <= max ? 0 : Math.max(0, Math.min(index - lead, text.length - max));
+  return (start ? '…' : '') + text.slice(start, start + max) + (start + max < text.length ? '…' : '');
 }
 
 /** 文件信息：大小/日期。 */

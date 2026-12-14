@@ -54,3 +54,20 @@ test('--help 与 --sources 不要求 source', () => {
   assert.equal(parseArgs(['--help']).help, true);
   assert.equal(parseArgs(['--sources']).listSources, true);
 });
+
+test('多个来源、ID 和 pattern；允许用等号查询以连字符开头的文本', () => {
+  const o = parseArgs(['--search', 'first', 'second', '--search=--help', '-s', 'Orca', '-s', 't3code', '-s', 'orca', '-i', 'abc', '-i', 't3code:DEF']);
+  assert.deepEqual(o.search, ['first', 'second', '--help']);
+  assert.deepEqual(o.sources, ['orca', 't3code']);
+  assert.deepEqual(o.ids, ['abc', 't3code:DEF']);
+});
+
+test('拒绝伪整数、无效角色、被下一个选项占用的值和未知的附加来源', () => {
+  for (const n of ['12x', '1.5', '9007199254740993', '-3']) {
+    assert.throws(() => parseArgs(['-s', 'pi', '--limit', n]), /整数/);
+  }
+  assert.throws(() => parseArgs(['-s', 'pi', '-s', 'oops']), /--source/);
+  assert.throws(() => parseArgs(['-s', 'pi', '--role', 'assistant']), /--role/);
+  assert.throws(() => parseArgs(['--search', '--json']), /缺少值/);
+  assert.throws(() => parseArgs(['--search= ']), /缺少值/);
+});
